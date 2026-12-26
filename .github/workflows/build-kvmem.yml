@@ -12,9 +12,12 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: '1'
+
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 360
     steps:
       - name: Checkout source
@@ -65,10 +68,18 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $vs = & $vswhere -version -latest -products '*' `
+          Write-Host '=== Installed Visual Studio instances ==='
+          & $vswhere -all -products '*' -property displayName, installationVersion, installationPath
+          $vs = & $vswhere -latest -products '*' `
             -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vs) { throw 'Visual Studio 2022 C++ Build Tools not found' }
+          if (-not $vs) { throw 'Visual Studio C++ x64 Build Tools not found' }
           & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if (-not $env:VSCMD_VER -or $env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
+            throw "x64 VS Developer Shell not initialized (VSCMD_VER=$env:VSCMD_VER, TGT_ARCH=$env:VSCMD_ARG_TGT_ARCH)"
+          }
+          Write-Host "VS DevShell ready: $env:VSCMD_VER"
+          foreach ($tool in 'cmake', 'ninja', 'cl', 'dumpbin') { $null = Get-Command $tool -ErrorAction Stop }
+          # build-backends.ps1 calls prepare-backends.py internally (44 verified patches)
           ./scripts/windows/build-backends.ps1 -Backend polystrata `
             -CudaPath $env:CUDA_PATH -CudaArchitectures '86-real' -Jobs 2
 
@@ -78,7 +89,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ x64 Build Tools not found' }
           & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if (-not $env:VSCMD_VER -or $env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
+            throw 'x64 VS Developer Shell not initialized (needed for dumpbin)'
+          }
           $worker = (Get-ChildItem -Path 'build-backends\polystrata' -Recurse -Filter 'strata-poly.exe' |
             Select-Object -First 1).FullName
           if (-not $worker) { throw 'strata-poly.exe not found' }
@@ -95,6 +110,13 @@ jobs:
           $bad = @($dlls | Where-Object { $_ -match '_13(_|\.)' -or $_ -match '64_13\.dll' })
           if ($bad.Count) { throw "Unexpected CUDA 13 DLLs: $($bad -join ', ')" }
           Write-Host ("Bundled DLLs (" + $dlls.Count + "): " + ($dlls -join ', '))
+          # -ComponentOnly returns before SHA256SUMS is written; generate it here
+          $hashes = foreach ($f in (Get-ChildItem -LiteralPath $out -Recurse -File | Sort-Object FullName)) {
+            ((Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) + '  ' +
+              $f.FullName.Substring($out.Length + 1).Replace('\', '/')
+          }
+          $hashes | Out-File -FilePath (Join-Path $out 'SHA256SUMS') -Encoding utf8
+          Write-Host "Package size: $([math]::Round(((Get-ChildItem -LiteralPath $out -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)) MB"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
