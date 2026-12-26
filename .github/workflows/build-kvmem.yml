@@ -58,9 +58,14 @@ jobs:
           $sha = (python -c "import json;print(json.load(open('backends/versions.json'))['polystrata']['base_commit'])").Trim()
           New-Item -ItemType Directory -Force -Path 'backends/polystrata' | Out-Null
           git -C backends/polystrata init
+          git -C backends/polystrata config core.autocrlf false
+          git -C backends/polystrata config core.eol lf
+          git -C backends/polystrata config core.safecrlf false
           git -C backends/polystrata remote add origin https://github.com/simplexai-labs/PolyStrata.git
-          git -C backends/polystrata fetch --depth 1 origin $sha
-          git -C backends/polystrata checkout --detach FETCH_HEAD
+          git -C backends/polystrata -c core.autocrlf=false fetch --depth 1 origin $sha
+          git -C backends/polystrata -c core.autocrlf=false checkout --detach FETCH_HEAD
+          $dirty = git -C backends/polystrata status --porcelain
+          if ($dirty) { throw "PolyStrata worktree not clean: $($dirty | Select-Object -First 10)" }
           if ((git -C backends/polystrata rev-parse HEAD).Trim() -ne $sha) { throw 'Pinned commit mismatch' }
 
       - name: Build PolyStrata worker for sm_86 (official build-backends.ps1)
