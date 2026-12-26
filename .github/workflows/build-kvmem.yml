@@ -1,0 +1,105 @@
+name: Build KVMem master (PolyStrata CUDA 12.9 / sm_86 / RTX 3060 Laptop)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch or tag of your fork to build'
+        required: true
+        default: 'master'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: false
+
+      - name: Install CUDA Toolkit 12.9.1 (nvcc 12.9.86, CUDA 12 line matching v0.20.poly2)
+        id: cuda
+        uses: mjun0812/setup-cuda@v1
+        with:
+          version: '12.9.1'
+          method: 'auto'
+
+      - name: Verify CUDA 12.9 toolchain (nvcc 12.9.86)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cudaPath = '${{ steps.cuda.outputs.cuda-path }}'
+          if (-not $cudaPath) { $cudaPath = $env:CUDA_PATH }
+          if (-not $cudaPath -or -not (Test-Path -LiteralPath "$cudaPath\bin\nvcc.exe")) {
+            throw "CUDA nvcc.exe not found (CUDA_PATH=$cudaPath)"
+          }
+          $ver = (& "$cudaPath\bin\nvcc.exe" --version | Out-String)
+          if ($ver -notmatch 'V12\.9\.86') { throw "Expected nvcc 12.9.86, got: $ver" }
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host $ver
+          & "$cudaPath\bin\nvcc.exe" --list-gpu-arch | Select-String 'compute_86'
+          foreach ($dll in 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll') {
+            if (-not (Test-Path -LiteralPath "$cudaPath\bin\$dll")) { throw "Missing $dll" }
+          }
+
+      - name: Fetch pinned PolyStrata commit (versions.json base_commit)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = (python -c "import json;print(json.load(open('backends/versions.json'))['polystrata']['base_commit'])").Trim()
+          New-Item -ItemType Directory -Force -Path 'backends/polystrata' | Out-Null
+          git -C backends/polystrata init
+          git -C backends/polystrata remote add origin https://github.com/simplexai-labs/PolyStrata.git
+          git -C backends/polystrata fetch --depth 1 origin $sha
+          git -C backends/polystrata checkout --detach FETCH_HEAD
+          if ((git -C backends/polystrata rev-parse HEAD).Trim() -ne $sha) { throw 'Pinned commit mismatch' }
+
+      - name: Build PolyStrata worker for sm_86 (official build-backends.ps1)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -version '[17.0,18.0)' -latest -products '*' `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio 2022 C++ Build Tools not found' }
+          & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          ./scripts/windows/build-backends.ps1 -Backend polystrata `
+            -CudaPath $env:CUDA_PATH -CudaArchitectures '86-real' -Jobs 2
+
+      - name: Package component (recursively copy CUDA 12 + VC CRT DLLs, clean-PATH verify)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $worker = (Get-ChildItem -Path 'build-backends\polystrata' -Recurse -Filter 'strata-poly.exe' |
+            Select-Object -First 1).FullName
+          if (-not $worker) { throw 'strata-poly.exe not found' }
+          Write-Host "Worker: $worker"
+          $out = Join-Path (Get-Location).Path 'dist\polystrata-component'
+          ./scripts/windows/package-polystrata.ps1 -ComponentOnly `
+            -Worker $worker -OutputDir $out -Backend cuda `
+            -CudaPath $env:CUDA_PATH -CudaArchs '86'
+          $workerDir = Join-Path $out 'workers\polystrata'
+          $dlls = @(Get-ChildItem -LiteralPath $workerDir -Filter '*.dll' | Select-Object -ExpandProperty Name)
+          foreach ($need in 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll', 'msvcp140.dll') {
+            if ($dlls -notcontains $need) { throw "Missing bundled DLL: $need" }
+          }
+          $bad = @($dlls | Where-Object { $_ -match '_13(_|\.)' -or $_ -match '64_13\.dll' })
+          if ($bad.Count) { throw "Unexpected CUDA 13 DLLs: $($bad -join ', ')" }
+          Write-Host ("Bundled DLLs (" + $dlls.Count + "): " + ($dlls -join ', '))
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kvmem-master-polystrata-cuda12-sm86
+          path: dist\polystrata-component\
+          if-no-files-found: error
+          retention-days: 30
